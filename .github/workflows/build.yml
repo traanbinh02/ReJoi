@@ -112,5 +112,5 @@ jobs:
           TAG="build-${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" "$IPA" \
             --title "Joi Tunes build ${GITHUB_RUN_NUMBER}" \
-            --notes "Joi Tunes (lõi nhạc YouTube Music). Cài bằng Feather / AltStore / SideStore / Sideloadly." \
+            --notes "" \
             --target "$GITHUB_SHA"
