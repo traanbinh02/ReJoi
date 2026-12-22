@@ -65,7 +65,7 @@ jobs:
           [[ ${sdk%%.*} -ge 26 ]] || { echo "::error::Cần iOS SDK 26 trở lên, máy này có $sdk"; exit 1; }
 
       - name: Cache Swift packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.SRC }}/.spm
           key: spm-${{ runner.os }}-${{ hashFiles('src/BitChordKit/Package.resolved') }}
@@ -148,8 +148,11 @@ jobs:
               [[ -s "$log" ]] || continue
               echo
               echo "== $log =="
-              found=$(grep -E '(error|fatal error): |^(xcodebuild: )?error: |Undefined symbols|^ld: |unable to type-check' "$log" \
-                | sed "s#$SRC/##g" | awk '!seen[$0]++' | head -200)
+              # Không có lỗi thì grep trả về 1, và bước này sẽ dừng giữa chừng nếu không có "|| true".
+              # Dòng "couldn’t be opened" chỉ là hậu quả của lỗi biên dịch ở trên nó.
+              found=$( { grep -E '(error|fatal error): |^(xcodebuild: )?error: |Undefined symbols|^ld: |unable to type-check' "$log" || true; } \
+                | { grep -v 'be opened because there is no such file' || true; } \
+                | sed "s#$SRC/##g" | awk '!seen[$0]++' | sed -n '1,200p')
               if [[ -n "$found" ]]; then echo "$found"; else tail -n 15 "$log" | sed "s#$SRC/##g"; fi
             done
           } > "$out"
