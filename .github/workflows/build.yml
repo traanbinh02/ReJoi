@@ -1,4 +1,4 @@
-name: Build IPA - Joi v3
+name: Build IPA
 "on":
   push:
     branches: [main]
