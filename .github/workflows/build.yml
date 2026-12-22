@@ -1,6 +1,5 @@
-name: Build IPA
-
-on:
+name: Build IPA - Joi v3
+"on":
   push:
     branches: [main]
   workflow_dispatch:
@@ -17,100 +16,195 @@ jobs:
     name: Build IPA
     runs-on: macos-26
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      # The repository holds only this workflow and source.zip (uploaded from a phone): unpack the
-      # project into the workspace and build it from there.
       - name: Unpack source
         run: |
           set -euo pipefail
-          unzip -q -o source.zip -d .
-          ls
+          dest=$(mktemp -d "$RUNNER_TEMP/joi.XXXXXX")
+          if ls Joi-[1-4].zip >/dev/null 2>&1; then
+            for i in 1 2 3 4; do
+              f="Joi-$i.zip"
+              test -s "$f" || { echo "::error::Missing $f in repository root"; exit 1; }
+              unzip -qo "$f" -d "$dest"
+            done
+            test -d "$dest/JoiBridge.xcworkspace" || { echo "::error::Expected JoiBridge in the four archives"; exit 1; }
+          elif test -s source.zip; then
+            unzip -qo source.zip -d "$dest"
+          else
+            echo "::error::Provide Joi-1.zip through Joi-4.zip or source.zip"
+            exit 1
+          fi
+          cd "$dest"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          for name in ('JoiBridge','BitChord'):
+              roots = [w.parent for w in Path.cwd().rglob(name+'.xcworkspace')
+                       if (w/'contents.xcworkspacedata').is_file()
+                       and (w.parent/'App'/(name+'.xcodeproj')/'project.pbxproj').is_file()
+                       and '__MACOSX' not in w.parts]
+              if not roots:
+                  continue
+              if len(roots)!=1 or '\n' in str(roots[0]):
+                  raise SystemExit('::error::Ambiguous workspace')
+              print('Selected',name,'at',roots[0])
+              with open(os.environ['GITHUB_ENV'],'a') as f:
+                  print('ROOT='+str(roots[0]),file=f)
+                  print('SCHEME='+name,file=f)
+              break
+          else:
+              raise SystemExit('::error::No supported workspace found in archive')
+          PY
 
-      # The newest Xcode on the image (the project needs Xcode 26 or later for its .icon files).
       - name: Select Xcode
         run: |
-          echo "Xcodes on this runner:"; ls -d /Applications/Xcode_*.app
-          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
-          echo "Using $XCODE"
+          set -euo pipefail
+          ls -d /Applications/Xcode_*.app
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           sudo xcode-select -s "$XCODE/Contents/Developer"
           echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
-      # Packages resolved on their own, with the full output, so a failure says which package
-      # and why (xcbeautify hides the reason under "Could not resolve package dependencies").
+      - name: Prepare Joi and verify Objective-C interface
+        if: env.SCHEME == 'JoiBridge'
+        run: |
+          set -euo pipefail
+          cd "$ROOT"
+          python3 scripts/prepare.py
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('Bridge/Commands.m')
+          s=p.read_text()
+          swift=Path('Bridge/Router.swift').read_text()
+          if '@objc(JBRouter)' not in swift or '@objc(configure:index:host:)' not in swift:
+              raise SystemExit('::error::Unsupported Swift router')
+          # Keep this declaration local to Commands.m. No generated header is needed at scan time.
+          decl="""@interface JBRouter : NSObject
+          @property (class, nonatomic, readonly) JBRouter *shared;
+          @property (nonatomic, readonly) BOOL engaged;
+          @property (nonatomic, readonly) double position;
+          @property (nonatomic, readonly) NSInteger state;
+          - (void)configure:(NSArray<NSString *> *)ids index:(NSInteger)start host:(MPMusicPlayerController *)host;
+          - (void)play;
+          - (void)pause;
+          - (void)stop;
+          - (void)seek:(double)value;
+          - (void)move:(NSInteger)delta;
+          - (void)installGestures;
+          @end"""
+          s=re.sub(r'(?m)^\s*#import\s+["<](?:JoiBridge/)?(?:JoiBridge-Swift|JBRouterPrivate)\.h[">][ \t]*$',decl,s)
+          if s.count('@interface JBRouter : NSObject')!=1 or 'JoiBridge-Swift.h' in s or 'JBRouterPrivate.h' in s:
+              raise SystemExit('::error::Unexpected Commands.m imports')
+          p.write_text(s)
+          print('Joi v3: local JBRouter interface verified')
+          PY
+          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -fblocks -fmodules             -target arm64-apple-ios26.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)"             Bridge/Commands.m 2>&1 | tee "$GITHUB_WORKSPACE/objc.log"
+
       - name: Resolve packages
         run: |
-          set -o pipefail
-          rm -rf .spm
-          xcodebuild -resolvePackageDependencies \
-            -workspace BitChord.xcworkspace -scheme BitChord \
-            -clonedSourcePackagesDirPath .spm \
-            -skipPackagePluginValidation -skipMacroValidation 2>&1 | tee resolve.log
-          echo "---- packages ----"
-          ls .spm/checkouts .spm/artifacts 2>/dev/null || true
+          set -euo pipefail
+          cd "$ROOT"
+          xcodebuild -resolvePackageDependencies             -workspace "$SCHEME.xcworkspace" -scheme "$SCHEME"             -clonedSourcePackagesDirPath "$ROOT/.spm"             2>&1 | tee "$GITHUB_WORKSPACE/resolve.log"
 
       - name: Build
         run: |
-          set -o pipefail
-          xcodebuild build \
-            -workspace BitChord.xcworkspace -scheme BitChord -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath .derived-release -clonedSourcePackagesDirPath .spm \
-            -skipPackagePluginValidation -skipMacroValidation \
-            -jobs "$(sysctl -n hw.ncpu)" \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            2>&1 | tee build.log | { if command -v xcbeautify >/dev/null; then xcbeautify --is-ci --renderer github-actions; else cat; fi; }
-
-      - name: Show compiler errors
-        if: failure()
-        run: |
-          echo "==== resolve ===="; tail -n 40 resolve.log 2>/dev/null || true
-          echo "==== compile errors ===="; grep -E "error:" build.log 2>/dev/null | sort -u | head -200 || true
+          set -euo pipefail
+          cd "$ROOT"
+          xcodebuild build             -workspace "$SCHEME.xcworkspace" -scheme "$SCHEME" -configuration Release             -destination 'generic/platform=iOS'             -derivedDataPath "$ROOT/.derived-release" -clonedSourcePackagesDirPath "$ROOT/.spm"             -jobs "$(sysctl -n hw.ncpu)"             COMPILER_INDEX_STORE_ENABLE=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""             2>&1 | tee "$GITHUB_WORKSPACE/build.log" | { if command -v xcbeautify >/dev/null; then xcbeautify --is-ci --renderer github-actions; else cat; fi; }
 
       - name: Package IPA
         run: |
           set -euo pipefail
-          APP=.derived-release/Build/Products/Release-iphoneos/BitChord.app
-          [ -d "$APP" ] || { echo "no app at $APP"; exit 1; }
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist")
-          BUILD=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Info.plist")
-          STAGE=$(mktemp -d)
-          mkdir -p "$STAGE/Payload"
-          cp -R "$APP" "$STAGE/Payload/"
-          STAGED="$STAGE/Payload/BitChord.app"
-          # Inside out: frameworks, each extension with its entitlements, then the app. Ad-hoc
-          # signatures; the sideloader re-signs with the installer's own Apple ID.
-          find "$STAGED" -name "*.framework" -type d -prune | while read -r fw; do
-            codesign --force --sign - --timestamp=none "$fw"
+          exec > >(tee "$GITHUB_WORKSPACE/package.log") 2>&1
+          cd "$ROOT"
+          products="$ROOT/.derived-release/Build/Products/Release-iphoneos"
+          if [[ "$SCHEME" == JoiBridge ]]; then
+            stage="$ROOT/build/stage"
+            app="$stage/Payload/Joi.app"
+            fw="$products/JoiBridge.framework"
+            test -f "$fw/JoiBridge" || { echo "::error::Missing $fw/JoiBridge"; exit 1; }
+            lipo -verify_arch arm64 "$fw/JoiBridge"
+            otool -L "$app/Joi" | grep -F '@rpath/JoiBridge.framework/JoiBridge'
+            ditto "$fw" "$app/Frameworks/JoiBridge.framework"
+          else
+            stage=$(mktemp -d)
+            mkdir -p "$stage/Payload"
+            app="$stage/Payload/BitChord.app"
+            ditto "$products/BitChord.app" "$app"
+          fi
+          sign() { codesign --force --sign - --timestamp=none "$@"; }
+          while IFS= read -r -d '' fw; do
+            sign "$fw"
+          done < <(find "$app" -depth -type d -name '*.framework' -print0)
+          if [[ "$SCHEME" == BitChord ]]; then
+            for ext in BitChordWidgetExtension BitChordShareExtension; do
+              if [[ -d "$app/PlugIns/$ext.appex" ]]; then
+                sign --entitlements "App/Config/${ext%Extension}.entitlements" "$app/PlugIns/$ext.appex"
+              fi
+            done
+            sign --entitlements App/Config/BitChord.entitlements "$app"
+          else
+            sign "$app"
+          fi
+          codesign --verify --deep --strict "$app"
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          ipa="build/JoiTunes-$version-$build-$GITHUB_RUN_NUMBER.ipa"
+          (cd "$stage" && zip -qry - Payload) > "$GITHUB_WORKSPACE/$ipa"
+          unzip -tq "$GITHUB_WORKSPACE/$ipa"
+          echo "IPA=$ipa" >> "$GITHUB_ENV"
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          for f in objc.log resolve.log build.log package.log; do
+            if [[ -s "$f" ]]; then
+              echo "==== $f ===="
+              grep -Ei 'error:|undefined symbols|ld: |fatal error' "$f" | sort -u | head -100 || true
+              tail -n 30 "$f"
+            fi
           done
-          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChordWidget.entitlements \
-            "$STAGED/PlugIns/BitChordWidgetExtension.appex"
-          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChordShare.entitlements \
-            "$STAGED/PlugIns/BitChordShareExtension.appex"
-          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChord.entitlements "$STAGED"
-          mkdir -p build
-          OUT="build/JoiTunes-$VERSION-$BUILD-${GITHUB_RUN_NUMBER}.ipa"
-          (cd "$STAGE" && zip -qry - Payload) > "$OUT"
-          ls -lh "$OUT"
-          echo "IPA=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs
+          path: |
+            objc.log
+            resolve.log
+            build.log
+            package.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ipa
           path: build/*.ipa
+          if-no-files-found: error
           retention-days: 30
 
-      # A release asset downloads as the .ipa itself, which a phone can open in a sideloader.
       - name: Publish release
+        if: github.event.repository.private == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" "$IPA" \
-            --title "Joi Tunes build ${GITHUB_RUN_NUMBER}" \
-            --notes "" \
-            --target "$GITHUB_SHA"
+          set -euo pipefail
+          tag="build-$GITHUB_RUN_NUMBER"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$IPA" --clobber
+          else
+            gh release create "$tag" "$IPA" --title "Joi Tunes build $GITHUB_RUN_NUMBER" --notes "" --target "$GITHUB_SHA"
+          fi
