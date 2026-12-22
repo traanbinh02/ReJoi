@@ -15,19 +15,31 @@ concurrency:
   group: build-ipa-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 env:
   SCHEME: BitChord
   SRC: ${{ github.workspace }}/src
 
 jobs:
-  build:
-    name: Build IPA
+  may_1:
+    name: Lượt 1 · Apple
     runs-on: macos-26
     timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-    steps:
+    # Kết quả chung do việc "Kết quả" ở cuối quyết định, để một lượt không có máy không làm cả lần chạy bị đỏ.
+    continue-on-error: true
+    outputs: &outputs
+      started: ${{ steps.start.outputs.started }}
+      link: ${{ steps.ipa.outputs.artifact-url }}
+    steps: &steps
+      - name: Start
+        id: start
+        run: |
+          echo "started=yes" >> "$GITHUB_OUTPUT"
+          echo "$(sw_vers -productVersion) · $(uname -m) · $(sysctl -n hw.ncpu) nhân"
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -173,6 +185,7 @@ jobs:
           retention-days: 7
 
       - name: Upload IPA
+        id: ipa
         uses: actions/upload-artifact@v6
         with:
           name: ipa
@@ -194,4 +207,56 @@ jobs:
           else
             gh release create "$tag" "$IPA" --title "Choice build $GITHUB_RUN_NUMBER" \
               --notes "Mã nguồn $SOURCE_COMMIT" --target "$GITHUB_SHA"
+          fi
+
+  may_2:
+    name: Lượt 2 · Intel
+    needs: may_1
+    if: ${{ !cancelled() && needs.may_1.outputs.started != 'yes' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    continue-on-error: true
+    outputs: *outputs
+    steps: *steps
+
+  may_3:
+    name: Lượt 3 · Apple
+    needs: [may_1, may_2]
+    if: ${{ !cancelled() && needs.may_1.outputs.started != 'yes' && needs.may_2.outputs.started != 'yes' }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    continue-on-error: true
+    outputs: *outputs
+    steps: *steps
+
+  may_4:
+    name: Lượt 4 · Intel
+    needs: [may_1, may_2, may_3]
+    if: ${{ !cancelled() && needs.may_1.outputs.started != 'yes' && needs.may_2.outputs.started != 'yes' && needs.may_3.outputs.started != 'yes' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    continue-on-error: true
+    outputs: *outputs
+    steps: *steps
+
+  ket_qua:
+    name: Kết quả
+    needs: [may_1, may_2, may_3, may_4]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report
+        env:
+          STARTED: ${{ needs.may_1.outputs.started }}${{ needs.may_2.outputs.started }}${{ needs.may_3.outputs.started }}${{ needs.may_4.outputs.started }}
+          LINK: ${{ needs.may_1.outputs.link }}${{ needs.may_2.outputs.link }}${{ needs.may_3.outputs.link }}${{ needs.may_4.outputs.link }}
+        run: |
+          if [[ -n "$LINK" ]]; then
+            echo "## [Tải IPA]($LINK)" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$STARTED" ]]; then
+            echo "::error::Đã có máy nhưng build lỗi. Xem mục \"Build lỗi\" ở trang Summary."
+            exit 1
+          else
+            echo "::error::GitHub không cấp được máy macOS sau 4 lượt. Mã nguồn chưa được build; đợi một lúc rồi bấm Re-run all jobs."
+            exit 1
           fi
